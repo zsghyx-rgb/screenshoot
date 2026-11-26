@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>手机长截图自动拼接工具</title>
+  <style>
+    :root {
+      --bg: #f3f6fb;
+      --card: #ffffff;
+      --text: #172033;
+      --sub: #667085;
+      --line: #d8deea;
+      --primary: #2563eb;
+      --primary2: #1d4ed8;
+      --ok: #15803d;
+      --warn: #b45309;
+      --danger: #b42318;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+      color: var(--text);
+      background: var(--bg);
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 24px; }
+    h1 { margin: 0 0 8px; font-size: 28px; }
+    .intro { margin: 0 0 20px; color: var(--sub); line-height: 1.65; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      box-shadow: 0 8px 24px rgba(16, 24, 40, .06);
+      padding: 18px;
+      margin-bottom: 18px;
+    }
+    #dropZone {
+      border: 2px dashed #9db4e9;
+      border-radius: 14px;
+      padding: 30px 18px;
+      text-align: center;
+      background: #f8faff;
+      cursor: pointer;
+      transition: .2s ease;
+    }
+    #dropZone.drag { border-color: var(--primary); background: #edf4ff; transform: scale(1.005); }
+    #dropZone strong { display: block; font-size: 18px; margin-bottom: 8px; }
+    #fileInput { display: none; }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 12px;
+      margin-top: 16px;
+    }
+    label { display: block; font-size: 13px; font-weight: 650; color: #344054; }
+    input[type="number"], input[type="text"], select {
+      width: 100%; margin-top: 6px; height: 40px; padding: 0 10px;
+      border: 1px solid var(--line); border-radius: 9px; background: white;
+    }
+    .check { display: flex; align-items: center; gap: 8px; padding-top: 25px; }
+    .check input { width: 18px; height: 18px; }
+    .buttons { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+    button {
+      border: 0; border-radius: 9px; padding: 11px 16px; font-weight: 700;
+      cursor: pointer; background: #e8edf7; color: #263248;
+    }
+    button.primary { color: white; background: var(--primary); }
+    button.primary:hover { background: var(--primary2); }
+    button:disabled { opacity: .48; cursor: not-allowed; }
+    #status { margin-top: 14px; padding: 11px 13px; border-radius: 9px; background: #f2f4f7; color: #475467; white-space: pre-wrap; }
+    .file-list { display: grid; gap: 9px; margin-top: 16px; }
+    .file-row {
+      display: grid; grid-template-columns: 52px 1fr auto auto; gap: 10px;
+      align-items: center; border: 1px solid var(--line); padding: 8px; border-radius: 10px;
+    }
+    .file-row img { width: 52px; height: 72px; object-fit: cover; border-radius: 6px; background: #eee; }
+    .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-meta { font-size: 12px; color: var(--sub); margin-top: 3px; }
+    .mini { padding: 7px 10px; font-size: 12px; }
+    .preview-wrap { overflow: auto; max-height: 75vh; background: #e5e7eb; border-radius: 10px; padding: 12px; text-align: center; }
+    #resultCanvas { max-width: 100%; height: auto; background: white; box-shadow: 0 2px 12px rgba(0,0,0,.15); }
+    .report { margin-top: 12px; font-size: 13px; color: #475467; line-height: 1.7; }
+    .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--danger); }
+    @media (max-width: 620px) {
+      .wrap { padding: 12px; }
+      .file-row { grid-template-columns: 44px 1fr auto; }
+      .file-row img { width: 44px; height: 62px; }
+      .move-buttons { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>手机长截图自动拼接工具</h1>
+    <p class="intro">按顺序加入连续截图。工具会比较上一张底部与下一张顶部，识别重叠区域，裁掉重复内容后在本机浏览器中合成长图。图片不会上传。</p>
+
+    <section class="card">
+      <div id="dropZone" role="button" tabindex="0">
+        <strong>点击选择或拖入多张截图</strong>
+        <span>支持 PNG、JPG、WEBP。建议每两张图保留至少 80–150 px 的相同内容。</span>
+        <input id="fileInput" type="file" accept="image/*" multiple />
+      </div>
+
+      <div class="controls">
+        <label>最大搜索重叠高度（px）
+          <input id="maxOverlap" type="number" value="900" min="80" max="3000" step="10" />
+        </label>
+        <label>最小有效重叠高度（px）
+          <input id="minOverlap" type="number" value="60" min="20" max="1000" step="10" />
+        </label>
+        <label>匹配容差（0–100）
+          <input id="tolerance" type="number" value="16" min="1" max="100" step="1" />
+        </label>
+        <label>顶部固定裁剪（px）
+          <input id="topCrop" type="number" value="0" min="0" max="1000" step="1" />
+        </label>
+        <label>底部固定裁剪（px）
+          <input id="bottomCrop" type="number" value="0" min="0" max="1000" step="1" />
+        </label>
+        <label>比较区域宽度
+          <select id="compareWidth">
+            <option value="0.80">中间 80%</option>
+            <option value="0.60" selected>中间 60%</option>
+            <option value="0.40">中间 40%</option>
+            <option value="1.00">全部宽度</option>
+          </select>
+        </label>
+        <label class="check"><input id="autoSort" type="checkbox" checked /> 按文件名数字排序</label>
+        <label class="check"><input id="scaleWidths" type="checkbox" checked /> 自动统一图片宽度</label>
+      </div>
+
+      <div class="buttons">
+        <button id="mergeBtn" class="primary" disabled>自动识别并拼接</button>
+        <button id="downloadBtn" disabled>下载 PNG</button>
+        <button id="clearBtn" disabled>清空</button>
+      </div>
+      <div id="status">等待选择图片。</div>
+      <div id="fileList" class="file-list"></div>
+    </section>
+
+    <section id="resultCard" class="card" hidden>
+      <h2>拼接结果</h2>
+      <div class="preview-wrap"><canvas id="resultCanvas"></canvas></div>
+      <div id="report" class="report"></div>
+    </section>
+  </div>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = id => document.getElementById(id);
+  const fileInput = $('fileInput');
+  const dropZone = $('dropZone');
+  const fileList = $('fileList');
+  const mergeBtn = $('mergeBtn');
+  const downloadBtn = $('downloadBtn');
+  const clearBtn = $('clearBtn');
+  const statusBox = $('status');
+  const canvas = $('resultCanvas');
+  const report = $('report');
+  const resultCard = $('resultCard');
+
+  let items = [];
+  let working = false;
+
+  const naturalCompare = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+
+  dropZone.addEventListener('click', () => fileInput.click());
+  dropZone.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') fileInput.click();
+  });
+  fileInput.addEventListener('change', () => addFiles([...fileInput.files]));
+  ['dragenter', 'dragover'].forEach(type => dropZone.addEventListener(type, e => {
+    e.preventDefault(); dropZone.classList.add('drag');
+  }));
+  ['dragleave', 'drop'].forEach(type => dropZone.addEventListener(type, e => {
+    e.preventDefault(); dropZone.classList.remove('drag');
+  }));
+  dropZone.addEventListener('drop', e => addFiles([...e.dataTransfer.files].filter(f => f.type.startsWith('image/'))));
+  $('autoSort').addEventListener('change', renderFiles);
+  mergeBtn.addEventListener('click', mergeAll);
+  downloadBtn.addEventListener('click', downloadPNG);
+  clearBtn.addEventListener('click', clearAll);
+
+  async function addFiles(files) {
+    const imageFiles = files.filter(f => f.type.startsWith('image/'));
+    if (!imageFiles.length) return setStatus('没有发现可用图片。', 'bad');
+    setStatus(`正在读取 ${imageFiles.length} 张图片…`);
+    for (const file of imageFiles) {
+      try {
+        const img = await loadImage(file);
+        items.push({ file, img, url: img.src });
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    if ($('autoSort').checked) items.sort((a, b) => naturalCompare(a.file, b.file));
+    renderFiles();
+    setStatus(`已载入 ${items.length} 张图片。请确认顺序，然后点击“自动识别并拼接”。`, 'ok');
+  }
+
+  function loadImage(file) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = URL.createObjectURL(file);
+    });
+  }
+
+  function renderFiles() {
+    if ($('autoSort').checked) items.sort((a, b) => naturalCompare(a.file, b.file));
+    fileList.innerHTML = '';
+    items.forEach((item, index) => {
+      const row = document.createElement('div');
+      row.className = 'file-row';
+      row.innerHTML = `
+        <img src="${item.url}" alt="">
+        <div><div class="file-name">${index + 1}. ${escapeHtml(item.file.name)}</div>
+        <div class="file-meta">${item.img.naturalWidth} × ${item.img.naturalHeight}px</div></div>
+        <div class="move-buttons">
+          <button class="mini" data-action="up" ${index === 0 ? 'disabled' : ''}>↑</button>
+          <button class="mini" data-action="down" ${index === items.length - 1 ? 'disabled' : ''}>↓</button>
+        </div>
+        <button class="mini" data-action="remove">删除</button>`;
+      row.querySelectorAll('button').forEach(btn => btn.addEventListener('click', () => {
+        const action = btn.dataset.action;
+        if (action === 'remove') { URL.revokeObjectURL(items[index].url); items.splice(index, 1); }
+        if (action === 'up' && index > 0) [items[index - 1], items[index]] = [items[index], items[index - 1]];
+        if (action === 'down' && index < items.length - 1) [items[index + 1], items[index]] = [items[index], items[index + 1]];
+        $('autoSort').checked = false;
+        renderFiles();
+      }));
+      fileList.appendChild(row);
+    });
+    mergeBtn.disabled = items.length < 2 || working;
+    clearBtn.disabled = items.length === 0 || working;
+  }
+
+  async function mergeAll() {
+    if (items.length < 2 || working) return;
+    working = true; renderFiles(); downloadBtn.disabled = true;
+    resultCard.hidden = true;
+
+    try {
+      const minOverlap = clamp(+$('minOverlap').value, 20, 2000);
+      const maxOverlapSetting = clamp(+$('maxOverlap').value, minOverlap, 5000);
+      const tolerance = clamp(+$('tolerance').value, 1, 100);
+      const topCrop = Math.max(0, +$('topCrop').value || 0);
+      const bottomCrop = Math.max(0, +$('bottomCrop').value || 0);
+      const widthRatio = +$('compareWidth').value;
+      const normalize = $('scaleWidths').checked;
+      const targetWidth = normalize ? Math.min(...items.map(x => x.img.naturalWidth)) : items[0].img.naturalWidth;
+
+      const prepared = items.map(item => prepareImage(item.img, targetWidth, topCrop, bottomCrop, normalize));
+      const overlaps = [];
+
+      for (let i = 0; i < prepared.length - 1; i++) {
+        setStatus(`正在分析第 ${i + 1}/${prepared.length - 1} 个连接位置…`);
+        await nextFrame();
+        const maxOverlap = Math.min(maxOverlapSetting, prepared[i].height - 1, prepared[i + 1].height - 1);
+        const found = findBestOverlap(prepared[i], prepared[i + 1], minOverlap, maxOverlap, tolerance, widthRatio);
+        overlaps.push(found);
+      }
+
+      const totalHeight = prepared.reduce((sum, p) => sum + p.height, 0) - overlaps.reduce((sum, o) => sum + o.height, 0);
+      const pixelCount = targetWidth * totalHeight;
+      if (pixelCount > 220000000) throw new Error('结果图片过大，浏览器可能无法创建。请减少图片数量、缩小原图，或分两次拼接。');
+
+      canvas.width = targetWidth;
+      canvas.height = totalHeight;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      let y = 0;
+      ctx.drawImage(prepared[0].canvas, 0, y); y += prepared[0].height;
+      for (let i = 1; i < prepared.length; i++) {
+        const overlap = overlaps[i - 1].height;
+        ctx.drawImage(prepared[i].canvas, 0, overlap, prepared[i].width, prepared[i].height - overlap,
+          0, y, prepared[i].width, prepared[i].height - overlap);
+        y += prepared[i].height - overlap;
+      }
+
+      report.innerHTML = overlaps.map((o, i) => {
+        const cls = o.accepted ? 'ok' : 'warn';
+        const desc = o.accepted ? `已裁除 ${o.height}px 重叠内容` : '未找到可靠重叠，按 0px 直接连接';
+        return `<div>图片 ${i + 1} → ${i + 2}：<span class="${cls}">${desc}</span>（差异分数 ${o.score.toFixed(1)}，置信度 ${o.confidence.toFixed(0)}%）</div>`;
+      }).join('');
+      resultCard.hidden = false;
+      downloadBtn.disabled = false;
+      setStatus(`拼接完成：${canvas.width} × ${canvas.height}px。请检查连接位置后下载 PNG。`, 'ok');
+      resultCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) {
+      console.error(err);
+      setStatus(`拼接失败：${err.message}`, 'bad');
+    } finally {
+      working = false; renderFiles();
+    }
+  }
+
+  function prepareImage(img, targetWidth, topCrop, bottomCrop, normalize) {
+    const sourceTop = Math.min(topCrop, img.naturalHeight - 1);
+    const sourceBottom = Math.min(bottomCrop, img.naturalHeight - sourceTop - 1);
+    const sourceHeight = img.naturalHeight - sourceTop - sourceBottom;
+    const outWidth = normalize ? targetWidth : img.naturalWidth;
+    if (!normalize && img.naturalWidth !== targetWidth) throw new Error('图片宽度不一致。请勾选“自动统一图片宽度”。');
+    const scale = outWidth / img.naturalWidth;
+    const outHeight = Math.max(1, Math.round(sourceHeight * scale));
+    const c = document.createElement('canvas'); c.width = outWidth; c.height = outHeight;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(img, 0, sourceTop, img.naturalWidth, sourceHeight, 0, 0, outWidth, outHeight);
+    return { canvas: c, ctx, width: outWidth, height: outHeight };
+  }
+
+  function findBestOverlap(a, b, minOverlap, maxOverlap, tolerance, widthRatio) {
+    if (maxOverlap < minOverlap) return { height: 0, score: 999, confidence: 0, accepted: false };
+
+    // Downsample for speed. Horizontal center avoids scroll bars and rounded screen edges.
+    const sampleW = Math.min(180, a.width);
+    const sampleHMax = Math.min(700, maxOverlap);
+    const regionW = Math.max(20, Math.floor(a.width * widthRatio));
+    const regionX = Math.floor((a.width - regionW) / 2);
+    const scaleY = sampleHMax / maxOverlap;
+
+    const ca = document.createElement('canvas'); ca.width = sampleW; ca.height = sampleHMax;
+    const cb = document.createElement('canvas'); cb.width = sampleW; cb.height = sampleHMax;
+    const xa = ca.getContext('2d', { willReadFrequently: true });
+    const xb = cb.getContext('2d', { willReadFrequently: true });
+    xa.drawImage(a.canvas, regionX, a.height - maxOverlap, regionW, maxOverlap, 0, 0, sampleW, sampleHMax);
+    xb.drawImage(b.canvas, regionX, 0, regionW, maxOverlap, 0, 0, sampleW, sampleHMax);
+    const da = xa.getImageData(0, 0, sampleW, sampleHMax).data;
+    const db = xb.getImageData(0, 0, sampleW, sampleHMax).data;
+
+    let best = { height: 0, score: Infinity };
+    const step = Math.max(2, Math.round(maxOverlap / sampleHMax));
+
+    // For candidate h, compare A's last h pixels with B's first h pixels.
+    for (let h = minOverlap; h <= maxOverlap; h += step) {
+      const sh = Math.max(4, Math.round(h * scaleY));
+      const aStartRow = sampleHMax - sh;
+      let diff = 0, count = 0;
+      const rowStep = 2, colStep = 2;
+      for (let y = 0; y < sh; y += rowStep) {
+        const ay = aStartRow + y;
+        const by = y;
+        for (let x = 0; x < sampleW; x += colStep) {
+          const ia = (ay * sampleW + x) * 4;
+          const ib = (by * sampleW + x) * 4;
+          // Perceptual luminance plus a small chroma term.
+          const ya = da[ia] * .299 + da[ia+1] * .587 + da[ia+2] * .114;
+          const yb = db[ib] * .299 + db[ib+1] * .587 + db[ib+2] * .114;
+          diff += Math.abs(ya - yb) + .12 * Math.abs(da[ia] - db[ib]) + .12 * Math.abs(da[ia+2] - db[ib+2]);
+          count++;
+        }
+      }
+      const score = diff / Math.max(1, count);
+      // Slight preference for longer matches when scores are nearly equal.
+      const adjusted = score - Math.min(2.5, h / maxOverlap * 2.5);
+      if (adjusted < best.adjusted || best.adjusted === undefined) best = { height: h, score, adjusted };
+    }
+
+    // Refine around the coarse winner at full candidate resolution but same samples.
+    const refineFrom = Math.max(minOverlap, best.height - step * 2);
+    const refineTo = Math.min(maxOverlap, best.height + step * 2);
+    for (let h = refineFrom; h <= refineTo; h++) {
+      const sh = Math.max(4, Math.round(h * scaleY));
+      const aStartRow = sampleHMax - sh;
+      let diff = 0, count = 0;
+      for (let y = 0; y < sh; y += 2) for (let x = 0; x < sampleW; x += 2) {
+        const ia = ((aStartRow + y) * sampleW + x) * 4;
+        const ib = (y * sampleW + x) * 4;
+        const ya = da[ia] * .299 + da[ia+1] * .587 + da[ia+2] * .114;
+        const yb = db[ib] * .299 + db[ib+1] * .587 + db[ib+2] * .114;
+        diff += Math.abs(ya-yb) + .12*Math.abs(da[ia]-db[ib]) + .12*Math.abs(da[ia+2]-db[ib+2]); count++;
+      }
+      const score = diff / Math.max(1, count);
+      const adjusted = score - Math.min(2.5, h / maxOverlap * 2.5);
+      if (adjusted < best.adjusted) best = { height: h, score, adjusted };
+    }
+
+    const accepted = best.score <= tolerance;
+    const confidence = Math.max(0, Math.min(100, 100 * (1 - best.score / Math.max(tolerance * 1.6, 1))));
+    return { height: accepted ? best.height : 0, score: best.score, confidence, accepted };
+  }
+
+  function downloadPNG() {
+    if (!canvas.width || !canvas.height) return;
+    setStatus('正在生成 PNG 文件…');
+    canvas.toBlob(blob => {
+      if (!blob) return setStatus('导出失败：图片可能超过浏览器允许的最大尺寸。请分批拼接。', 'bad');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `长截图_${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      setStatus('PNG 已下载。', 'ok');
+    }, 'image/png');
+  }
+
+  function clearAll() {
+    items.forEach(x => URL.revokeObjectURL(x.url)); items = [];
+    fileInput.value = ''; fileList.innerHTML = ''; canvas.width = canvas.height = 0;
+    resultCard.hidden = true; downloadBtn.disabled = true; renderFiles(); setStatus('已清空。');
+  }
+
+  function setStatus(text, cls = '') { statusBox.textContent = text; statusBox.className = cls; }
+  function clamp(n, min, max) { return Math.min(max, Math.max(min, Number.isFinite(n) ? n : min)); }
+  function nextFrame() { return new Promise(resolve => requestAnimationFrame(() => resolve())); }
+  function escapeHtml(s) { return s.replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c])); }
+})();
+</script>
+</body>
+</html>
