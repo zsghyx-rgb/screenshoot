@@ -37,8 +37,11 @@ select{font:inherit;flex:1;padding:8px;border-radius:10px;border:1px solid var(-
 .seam{border-top:1px solid var(--line);padding:10px 0}
 .seam .sh{display:flex;align-items:center;gap:8px;font-size:14px;margin-bottom:6px}
 .seam .tag{color:var(--mute);flex:1;font-size:13px}.seam .tag.bad{color:var(--warn)}
-.seam canvas{width:100%;max-width:360px;display:block;border:1px solid var(--line);border-radius:6px;background:#888}
-.seam .nb{display:flex;gap:6px;margin-top:8px;max-width:360px}
+.seam canvas{width:100%;max-width:540px;display:block;border:1px solid var(--line);border-radius:6px;background:#888;touch-action:none;cursor:ns-resize;-webkit-user-select:none;user-select:none}
+.seam .lay{display:flex;gap:6px;margin-top:8px;max-width:540px}
+.seam .lay button{flex:1;padding:7px 0;font-size:14px;border-radius:8px}
+.seam .lay button.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+.seam .nb{display:flex;gap:6px;margin-top:8px;max-width:540px}
 .seam .nb button{flex:1;padding:8px 0;font-size:14px;border-radius:8px}
 .seam .rst{padding:4px 10px;font-size:13px}
 .hint{font-size:13px;color:var(--mute);margin:6px 0 0}
@@ -77,7 +80,7 @@ select{font:inherit;flex:1;padding:8px;border-radius:10px;border:1px solid var(-
 
 <div class="box" id="seamBox" style="display:none">
   <b>接缝微调</b>
-  <p class="hint">每个预览是接缝处上下各一段，红线为拼接位置。若内容没接上，用 ▲ 让下面那张图的内容上移，▼ 下移（单位像素）。</p>
+  <p class="hint">在预览图上<b>上下拖动</b>来对齐，红线是拼接位置；▲▼ 为 10 / 1 像素微调。重叠部分显示哪张图由“在上”按钮决定，另一张在重叠处被覆盖。</p>
   <div id="seamList"></div>
 </div>
 
@@ -97,7 +100,8 @@ const items = [], seams = new Map(), cv = document.createElement('canvas');
 let uid = 0, lastBlob = null, lastUrl = null, timer = null, running = false, again = false;
 const MAX_PIXELS = 16000000; // iOS Safari 画布面积上限约 1677 万像素
 const tick = () => new Promise(r => setTimeout(r, 0));
-const S = {top:0, bot:0, fmt:'png', q:90, auto:true}, nudges = new Map();
+const S = {top:0, bot:0, fmt:'png', q:90, auto:true}, nudges = new Map(), layers = new Map();
+let drag = null;
 let lastSeams = [];
 try{ const o = JSON.parse(localStorage.getItem('stitch') || '{}'); if (o.fmt) S.fmt = o.fmt; if (o.q) S.q = o.q; }catch(e){}
 function save(){ try{ localStorage.setItem('stitch', JSON.stringify({fmt:S.fmt, q:S.q})); }catch(e){} }
@@ -115,7 +119,7 @@ $('go').onclick = () => run();
 $('auto').onclick = () => { S.auto = true; run(); };
 $('sort').onclick = () => { items.sort((a,b) => a.name.localeCompare(b.name, undefined, {numeric:true})); render(); schedule(); };
 $('clear').onclick = () => {
-  items.forEach(i => i.bmp.close && i.bmp.close()); items.length = 0; seams.clear(); nudges.clear(); lastSeams = []; renderSeams();
+  items.forEach(i => i.bmp.close && i.bmp.close()); items.length = 0; seams.clear(); nudges.clear(); layers.clear(); lastSeams = []; renderSeams();
   $('out').style.display = 'none'; say(''); render();
 };
 function say(t){ $('msg').textContent = t || ''; }
@@ -210,21 +214,24 @@ function detectCrop(){
   S.top = pad(Math.min(...hs)); S.bot = pad(Math.min(...fs)); syncUI();
 }
 
-/* ---------- 接缝微调 ---------- */
+/* ---------- 接缝微调：拖拽对齐 + 选择谁在上 ---------- */
 function drawSeam(m, cvs){
-  const W = items[0].bmp.width, k = 360 / W, win = 500;
-  const aH = Math.max(0, Math.min(win, m.aEnd - m.aStart)), bH = Math.max(0, Math.min(win, m.bEnd - m.start));
-  cvs.width = 360; cvs.height = Math.max(2, Math.round((aH + bH) * k));
+  const W = items[0].bmp.width, CW = 540, k = CW / W, win = 500;
+  const ov = m.topB ? Math.max(0, m.start - m.bTop) : 0;           // 下图在上时，上图被覆盖的行数
+  const aEnd = m.aEnd0 - ov, bStart = ov > 0 ? m.bTop : m.start;
+  const aH = Math.max(0, Math.min(win, aEnd - m.aStart)), bH = Math.max(0, Math.min(win, m.bEnd - bStart));
+  cvs.width = CW; cvs.height = Math.max(2, Math.round((aH + bH) * k));
   const x = cvs.getContext('2d'), sa = m.A.bmp.width / W, sb = m.B.bmp.width / W;
-  if (aH) x.drawImage(m.A.bmp, 0, (m.aEnd - aH) * sa, m.A.bmp.width, aH * sa, 0, 0, 360, aH * k);
-  if (bH) x.drawImage(m.B.bmp, 0, m.start * sb, m.B.bmp.width, bH * sb, 0, aH * k, 360, bH * k);
-  x.fillStyle = 'rgba(230,40,40,.85)'; x.fillRect(0, Math.round(aH * k) - 1, 360, 2);
+  if (aH) x.drawImage(m.A.bmp, 0, (aEnd - aH) * sa, m.A.bmp.width, aH * sa, 0, 0, CW, aH * k);
+  if (bH) x.drawImage(m.B.bmp, 0, bStart * sb, m.B.bmp.width, bH * sb, 0, aH * k, CW, bH * k);
+  x.fillStyle = 'rgba(230,40,40,.85)'; x.fillRect(0, Math.round(aH * k) - 1, CW, 2);
 }
 function updateSeam(m, row){
   drawSeam(m, row.querySelector('canvas'));
   const t = row.querySelector('.tag');
-  t.textContent = (m.ok ? '自动对齐' : '未找到重叠，请手动对齐') + (m.nd ? `，已微调 ${m.nd > 0 ? '▲' : '▼'}${Math.abs(m.nd)}px` : '');
+  t.textContent = (m.ok ? '自动对齐' : '未找到重叠，请拖拽对齐') + (m.nd ? `，已调整 ${m.nd > 0 ? '▲' : '▼'}${Math.abs(m.nd)}px` : '');
   t.className = 'tag' + (m.ok || m.nd ? '' : ' bad');
+  const b = row.querySelectorAll('.lay button'); b[0].classList.toggle('on', !m.topB); b[1].classList.toggle('on', m.topB);
 }
 function renderSeams(){
   const box = $('seamBox'), list = $('seamList'), sig = lastSeams.map(m => m.key).join();
@@ -233,20 +240,51 @@ function renderSeams(){
     list.dataset.sig = sig; list.innerHTML = '';
     lastSeams.forEach(m => {
       const d = document.createElement('div'); d.className = 'seam';
-      d.innerHTML = `<div class="sh"><b>接缝 ${m.i}（第${m.i}、${m.i+1}张）</b><span class="tag"></span><button class="rst">复位</button></div><canvas></canvas>
-        <div class="nb">${[[100,'▲100'],[10,'▲10'],[1,'▲1'],[-1,'▼1'],[-10,'▼10'],[-100,'▼100']].map(([v, l]) => `<button data-d="${v}">${l}</button>`).join('')}</div>`;
-      d.querySelectorAll('.nb button').forEach(b => b.onclick = () => nudge(m.key, +b.dataset.d));
-      d.querySelector('.rst').onclick = () => { const cur = lastSeams.find(x => x.key === m.key); nudge(m.key, -(cur.nd || 0)); };
+      d.innerHTML = `<div class="sh"><b>接缝 ${m.i}</b><span class="tag"></span><button class="rst">复位</button></div><canvas></canvas>
+        <div class="nb">${[[10,'▲10'],[1,'▲1'],[-1,'▼1'],[-10,'▼10']].map(([v, l]) => `<button data-d="${v}">${l}</button>`).join('')}</div>
+        <div class="lay"><button>第${m.i}张在上</button><button>第${m.i+1}张在上</button></div>`;
+      const cvs = d.querySelector('canvas');
+      cvs.addEventListener('pointerdown', e => { drag = {key:m.key, y:e.clientY, nd:nudges.get(m.key) || 0, scale:items[0].bmp.width / cvs.getBoundingClientRect().width}; cvs.setPointerCapture(e.pointerId); e.preventDefault(); });
+      cvs.addEventListener('pointermove', e => { if (drag && drag.key === m.key) setNudge(m.key, drag.nd + Math.round((drag.y - e.clientY) * drag.scale)); });
+      ['pointerup','pointercancel'].forEach(t => cvs.addEventListener(t, () => { drag = null; }));
+      d.querySelectorAll('.nb button').forEach(b => b.onclick = () => setNudge(m.key, (nudges.get(m.key) || 0) + +b.dataset.d));
+      d.querySelector('.rst').onclick = () => setNudge(m.key, 0);
+      d.querySelectorAll('.lay button').forEach((b, t) => b.onclick = () => {
+        const cur = lastSeams.find(x => x.key === m.key); layers.set(m.key, !!t); cur.topB = !!t;
+        updateSeam(cur, list.children[lastSeams.indexOf(cur)]); schedule();
+      });
       list.appendChild(d);
     });
   }
-  lastSeams.forEach((m, i) => updateSeam(m, list.children[i]));
+  lastSeams.forEach((m, i) => { if (!(drag && drag.key === m.key)) updateSeam(m, list.children[i]); });
 }
-function nudge(key, d){
-  const i = lastSeams.findIndex(m => m.key === key); if (i < 0 || !d) return;
-  const m = lastSeams[i], nd = (nudges.get(key) || 0) + d;
-  nudges.set(key, nd); m.nd = nd; m.start = Math.min(Math.max(m.start + d, 0), m.bEnd);
+function setNudge(key, nd){
+  const i = lastSeams.findIndex(m => m.key === key); if (i < 0) return;
+  const m = lastSeams[i]; nudges.set(key, nd); m.nd = nd;
+  m.start = Math.min(Math.max(m.base + nd, 0), m.bEnd);
   updateSeam(m, $('seamList').children[i]); schedule(600);
+}
+
+/* ---------- 原分辨率最终校准（±3px），消除缩略图带来的 1~2px 误差 ---------- */
+function band(it, W, y0, h){
+  const sc = it.bmp.width / W, c = document.createElement('canvas'); c.width = W; c.height = h;
+  const x = c.getContext('2d', {willReadFrequently:true});
+  x.drawImage(it.bmp, 0, y0 * sc, it.bmp.width, h * sc, 0, 0, W, h);
+  const d = x.getImageData(0, 0, W, h).data, g = new Uint8Array(W * h);
+  for (let i = 0, p = 1; i < g.length; i++, p += 4) g[i] = d[p];
+  return g;
+}
+function refine(A, B, W, start, bTop, aBot, aH){
+  const h = Math.min(400, start - bTop - 3), ay0 = bTop + aBot - start - 3;
+  if (h < 30 || ay0 < 0 || ay0 + h + 6 > aH) return start;
+  const ga = band(A, W, ay0, h + 6), gb = band(B, W, bTop, h);
+  let best = 1e18, bd = 0;
+  for (let dl = -3; dl <= 3; dl++){
+    const o = 3 - dl; let t = 0;
+    for (let r = 0; r < h; r++){ const ao = (o + r) * W, bo = r * W; for (let c = 0; c < W; c += 2) t += Math.abs(ga[ao + c] - gb[bo + c]); }
+    if (t < best){ best = t; bd = dl; }
+  }
+  return start + bd;
 }
 
 /* ---------- 单个接缝（带缓存） ---------- */
@@ -270,7 +308,7 @@ async function seam(i, W, H, n){
       const lo = Math.max(Math.round(aTopOut*f2), Math.round(c.y*r - r*2 - 2));
       const hi = Math.min(aB2 - mo2, Math.round(c.y*r + r*2 + 2));
       const fine = match(A2, B2, aB2, bT2, bB2, mo2, lo, hi, 2, 2);
-      if (fine.y >= 0){ start = Math.round(bTopOut + (aB2 - fine.y) / f2); ok = true; }
+      if (fine.y >= 0){ start = refine(A, B, W, Math.round(bTopOut + (aB2 - fine.y) / f2), bTopOut, aBotOut, H[i-1]); ok = true; }
     }
   }
   const res = {start:Math.min(Math.max(start, 0), bBotOut), ok, end:bBotOut};
@@ -290,10 +328,11 @@ async function stitch(){
     for (let i = 1; i < n; i++){
       say(`正在匹配接缝 ${i}/${n-1}…`); await tick();
       const s = await seam(i, W, H, n);
-      const key = items[i-1].id + '_' + items[i].id, nd = nudges.get(key) || 0;
-      segStart[i] = Math.min(Math.max(s.start + nd, 0), s.end);
-      seamInfo.push({A:items[i-1], B:items[i], key, i, ok:s.ok, nd, aStart:segStart[i-1], aEnd:segEnd[i-1], start:segStart[i], bEnd:segEnd[i]});
-      if (s.ok){ okCount++; if (segStart[i] >= s.end) warns.push(`第 ${i+1} 张没有新增内容。`); }
+      const key = items[i-1].id + '_' + items[i].id, nd = nudges.get(key) || 0, topB = layers.get(key) || false;
+      const st = Math.min(Math.max(s.start + nd, 0), s.end), bTop = S.top, ov = Math.max(0, st - bTop), aEnd0 = segEnd[i-1];
+      if (topB && ov > 0){ segStart[i] = bTop; segEnd[i-1] = Math.max(segStart[i-1], aEnd0 - ov); } else segStart[i] = st;
+      seamInfo.push({A:items[i-1], B:items[i], key, i, ok:s.ok, nd, base:s.start, topB, bTop, aStart:segStart[i-1], aEnd0, start:st, bEnd:segEnd[i]});
+      if (s.ok){ okCount++; if (st >= s.end) warns.push(`第 ${i+1} 张没有新增内容。`); }
       else warns.push(`第 ${i} 与第 ${i+1} 张没找到可靠的重叠，已直接首尾相接。`);
     }
     say('正在合成…'); await tick();
