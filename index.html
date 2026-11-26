@@ -2,13 +2,14 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
 <title>截图拼接</title>
 <style>
 :root{--bg:#f2f4f1;--surface:#fff;--ink:#1b2420;--mute:#66726b;--line:#d9dfdb;--accent:#0f6b4f;--accent-ink:#fff;--warn:#b4530a}
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121614;--surface:#1b211e;--ink:#e8eeea;--mute:#8d9a93;--line:#2c3631;--accent:#4fc59a;--accent-ink:#06261b;--warn:#f0a35e}}
 *{box-sizing:border-box}
 html,body{margin:0}
+html{touch-action:pan-x pan-y;-webkit-text-size-adjust:100%}
 body{background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,"PingFang SC","Helvetica Neue",sans-serif;
 padding:max(16px,env(safe-area-inset-top)) 16px max(24px,env(safe-area-inset-bottom))}
 main{max-width:720px;margin:0 auto}
@@ -84,8 +85,8 @@ let uid = 0, lastBlob = null, lastUrl = null, timer = null, running = false, aga
 const MAX_PIXELS = 16000000; // iOS Safari 画布面积上限约 1677 万像素
 const tick = () => new Promise(r => setTimeout(r, 0));
 const S = {top:0, bot:0, fmt:'png', q:90};
-try{ Object.assign(S, JSON.parse(localStorage.getItem('stitch') || '{}')); }catch(e){}
-function save(){ try{ localStorage.setItem('stitch', JSON.stringify(S)); }catch(e){} }
+try{ const o = JSON.parse(localStorage.getItem('stitch') || '{}'); if (o.fmt) S.fmt = o.fmt; if (o.q) S.q = o.q; }catch(e){}
+function save(){ try{ localStorage.setItem('stitch', JSON.stringify({fmt:S.fmt, q:S.q})); }catch(e){} }
 function syncUI(){
   for (const k of ['top','bot','q']){ $(k).value = S[k]; $(k+'v').textContent = S[k]; }
   $('fmt').value = S.fmt; $('qrow').style.display = S.fmt === 'jpeg' ? 'flex' : 'none';
@@ -153,17 +154,27 @@ function gray(it, W, sw){
   for (let i = 0, p = 0; i < g.length; i++, p += 4) g[i] = (d[p]*77 + d[p+1]*150 + d[p+2]*29) >> 8;
   return (it.gc[key] = {g, w:sw, h, f});
 }
-function match(A, B, bTop, bh, y0, y1, cs, rs){
+// 在 A 中寻找 B（从 bT 起）的位置 y，允许只部分重叠；分数=重叠区平均差，空白区加罚分
+function match(A, B, aB, bT, bB, minOv, y0, y1, cs, rs){
+  const N = Math.ceil(B.w / cs), cum = new Float64Array(B.h + 1), cq = new Float64Array(B.h + 1);
+  for (let r = 0; r < B.h; r++){
+    let t = 0, q = 0;
+    for (let c = 0; c < B.w; c += cs){ const v = B.g[r*B.w + c]; t += v; q += v*v; }
+    cum[r+1] = cum[r] + t; cq[r+1] = cq[r] + q;
+  }
   let best = 1e9, by = -1;
   for (let y = y0; y <= y1; y++){
-    let s = 0, n = 0, dead = false;
-    for (let r = 0; r < bh; r += rs){
-      const ao = (y + r) * A.w, bo = (bTop + r) * B.w;
-      for (let c = 0; c < A.w; c += cs){ s += Math.abs(A.g[ao + c] - B.g[bo + c]); n++; }
-      if (r > bh / 4 && s / n > best * 1.5){ dead = true; break; } // 提前淘汰
+    const ov = Math.min(aB - y, bB - bT); if (ov < minOv) continue;
+    let t = 0, n = 0, dead = false;
+    for (let r = 0; r < ov; r += rs){
+      const ao = (y + r) * A.w, bo = (bT + r) * B.w;
+      for (let c = 0; c < A.w; c += cs){ t += Math.abs(A.g[ao + c] - B.g[bo + c]); n++; }
+      if (r > ov / 4 && t / n > best * 1.5){ dead = true; break; }
     }
     if (dead) continue;
-    const m = s / (n || 1);
+    const cnt = ov * N, mu = (cum[bT+ov] - cum[bT]) / cnt;
+    const sd = Math.sqrt(Math.max(0, (cq[bT+ov] - cq[bT]) / cnt - mu*mu));
+    const m = t / n + (sd < 6 ? 25 : 0);
     if (m < best){ best = m; by = y; }
   }
   return {y:by, score:best};
@@ -176,18 +187,16 @@ async function autoDetect(){
   const W = items[0].bmp.width, sw = 160, hs = [], fs = [];
   for (let i = 1; i < items.length; i++){
     const A = gray(items[i-1], W, sw), B = gray(items[i], W, sw);
-    const rd = (a, b) => { let s = 0; for (let c = 0; c < sw; c++) s += Math.abs(A.g[a*sw+c] - B.g[b*sw+c]); return s / sw; };
-    const lim = Math.floor(Math.min(A.h, B.h) * .35);
-    let t = 0, b = 0;
-    while (t < lim && rd(t, t) < 3) t++;
-    while (b < lim && rd(A.h-1-b, B.h-1-b) < 3) b++;
-    hs.push(t / A.f); fs.push(b / A.f);
+    const same = (a, b) => { let t = 0; for (let c = 0; c < sw; c++) t += Math.abs(A.g[a*sw+c] - B.g[b*sw+c]); return t / sw < 3; };
+    const lim = Math.floor(Math.min(A.h, B.h) * .35), gap = Math.max(3, Math.round(A.h * .025));
+    const run = at => { let last = -1, g = 0; for (let k = 0; k < lim; k++){ if (same(...at(k))){ last = k; g = 0; } else if (++g > gap) break; } return last + 1; };
+    hs.push(run(k => [k, k]) / A.f);
+    fs.push(run(k => [A.h-1-k, B.h-1-k]) / A.f);
   }
-  const med = a => a.sort((x, y) => x - y)[a.length >> 1];
   const pad = v => v > 0 ? Math.min(600, Math.round(v) + 4) : 0;
-  S.top = pad(med(hs)); S.bot = pad(med(fs)); save(); syncUI();
+  S.top = pad(Math.min(...hs)); S.bot = pad(Math.min(...fs)); syncUI();
   clearTimeout(timer); await stitch();
-  say(`已自动设置：顶部 ${S.top}px，底部 ${S.bot}px。` + ($('msg').textContent ? '\n' + $('msg').textContent : ''));
+  say(`已自动设置：顶部 ${S.top}px，底部 ${S.bot}px，可再手动微调。` + ($('msg').textContent ? '\n' + $('msg').textContent : ''));
 }
 
 /* ---------- 单个接缝（带缓存） ---------- */
@@ -202,14 +211,15 @@ async function seam(i, W, H, n){
     const sw1 = 160, A1 = gray(A, W, sw1), B1 = gray(B, W, sw1), f1 = A1.f;
     const aT = Math.round(aTopOut*f1), aB = Math.min(A1.h, Math.round(aBotOut*f1));
     const bT = Math.round(bTopOut*f1), bB = Math.min(B1.h, Math.round(bBotOut*f1));
-    const bh = Math.max(12, Math.min(bB - bT, Math.round((bB - bT) * .25)));
-    const c = match(A1, B1, bT, bh, aT, aB - bh, 1, 1);
+    const mo = Math.max(8, Math.round((bB - bT) * .05));
+    const c = match(A1, B1, aB, bT, bB, mo, aT, aB - mo, 1, 1);
     if (c.y >= 0 && c.score < 14){
       const sw2 = Math.min(W, 640), A2 = gray(A, W, sw2), B2 = gray(B, W, sw2), f2 = A2.f, r = f2 / f1;
-      const bT2 = Math.round(bTopOut*f2), aB2 = Math.min(A2.h, Math.round(aBotOut*f2)), bh2 = Math.round(bh * r);
+      const bT2 = Math.round(bTopOut*f2), bB2 = Math.min(B2.h, Math.round(bBotOut*f2));
+      const aB2 = Math.min(A2.h, Math.round(aBotOut*f2)), mo2 = Math.max(8, Math.round(mo * r * .5));
       const lo = Math.max(Math.round(aTopOut*f2), Math.round(c.y*r - r*2 - 2));
-      const hi = Math.min(aB2 - bh2, Math.round(c.y*r + r*2 + 2));
-      const fine = match(A2, B2, bT2, bh2, lo, hi, 2, 2);
+      const hi = Math.min(aB2 - mo2, Math.round(c.y*r + r*2 + 2));
+      const fine = match(A2, B2, aB2, bT2, bB2, mo2, lo, hi, 2, 2);
       if (fine.y >= 0){ start = Math.round(bTopOut + (aB2 - fine.y) / f2); ok = true; }
     }
   }
@@ -276,6 +286,8 @@ $('share').onclick = async () => {
     else $('dl').click();
   }catch(e){ /* 用户取消 */ }
 };
+['gesturestart','gesturechange','gestureend'].forEach(t => document.addEventListener(t, e => e.preventDefault()));
+document.addEventListener('touchmove', e => { if (e.touches.length > 1) e.preventDefault(); }, {passive:false});
 render();
 </script>
 </body>
