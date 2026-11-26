@@ -32,6 +32,7 @@ input[type=file]{display:none}
 .row label{flex:0 0 7.5em;font-size:14px}
 .row input[type=range]{flex:1;accent-color:var(--accent)}
 .row output{flex:0 0 3.5em;text-align:right;font-variant-numeric:tabular-nums;color:var(--mute);font-size:14px}
+select{font:inherit;flex:1;padding:8px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--ink)}
 .hint{font-size:13px;color:var(--mute);margin:6px 0 0}
 #msg{font-size:14px;color:var(--warn);margin:8px 0 0;white-space:pre-line}
 .acts{display:flex;gap:10px;flex-wrap:wrap}
@@ -52,10 +53,17 @@ input[type=file]{display:none}
 </div>
 
 <div class="box" id="opts">
-  <div class="row"><label for="top">顶部裁掉</label><input id="top" type="range" min="0" max="500" step="2" value="0"><output id="topv">0</output></div>
-  <div class="row"><label for="bot">底部裁掉</label><input id="bot" type="range" min="0" max="500" step="2" value="0"><output id="botv">0</output></div>
-  <p class="hint">单位为像素（按第一张图的宽度计算）。若每张图的顶部有状态栏/导航栏、底部有标签栏，调大这两项可避免它们重复出现；第一张保留顶部，最后一张保留底部。</p>
-  <div class="row" style="margin-top:12px"><button id="go" class="primary" style="flex:1" disabled>拼接</button></div>
+  <div class="row"><label for="top">顶部裁掉</label><input id="top" type="range" min="0" max="600" step="2" value="0"><output id="topv">0</output></div>
+  <div class="row"><label for="bot">底部裁掉</label><input id="bot" type="range" min="0" max="600" step="2" value="0"><output id="botv">0</output></div>
+  <p class="hint">点“自动检测固定栏”可自动填入。单位为像素（按第一张图的宽度计算）。若每张图的顶部有状态栏/导航栏、底部有标签栏，调大这两项可避免它们重复出现；第一张保留顶部，最后一张保留底部。</p>
+  <div class="row"><label for="fmt">输出格式</label><select id="fmt"><option value="png">PNG（无损）</option><option value="jpeg">JPEG（体积小）</option></select></div>
+  <div class="row" id="qrow"><label for="q">JPEG 质量</label><input id="q" type="range" min="50" max="100" value="90"><output id="qv">90</output></div>
+  <div class="acts" style="margin-top:12px">
+    <button id="auto" disabled>自动检测固定栏</button>
+    <button id="sort" disabled>按文件名排序</button>
+    <button id="clear" disabled>清空</button>
+    <button id="go" class="primary" disabled>重新拼接</button>
+  </div>
   <div id="msg"></div>
 </div>
 
@@ -71,129 +79,169 @@ input[type=file]{display:none}
 
 <script>
 const $ = id => document.getElementById(id);
-const items = [];           // {bmp, url, name}
-let lastBlob = null, lastUrl = null, timer = null, running = false, again = false;
+const items = [], seams = new Map(), cv = document.createElement('canvas');
+let uid = 0, lastBlob = null, lastUrl = null, timer = null, running = false, again = false;
 const MAX_PIXELS = 16000000; // iOS Safari 画布面积上限约 1677 万像素
+const tick = () => new Promise(r => setTimeout(r, 0));
+const S = {top:0, bot:0, fmt:'png', q:90};
+try{ Object.assign(S, JSON.parse(localStorage.getItem('stitch') || '{}')); }catch(e){}
+function save(){ try{ localStorage.setItem('stitch', JSON.stringify(S)); }catch(e){} }
+function syncUI(){
+  for (const k of ['top','bot','q']){ $(k).value = S[k]; $(k+'v').textContent = S[k]; }
+  $('fmt').value = S.fmt; $('qrow').style.display = S.fmt === 'jpeg' ? 'flex' : 'none';
+}
+syncUI();
+for (const k of ['top','bot','q']) $(k).addEventListener('input', () => { S[k] = +$(k).value; $(k+'v').textContent = S[k]; save(); schedule(); });
+$('fmt').onchange = () => { S.fmt = $('fmt').value; syncUI(); save(); schedule(); };
 
 $('file').addEventListener('change', e => addFiles([...e.target.files]));
-['dragover','drop'].forEach(t => $('drop').addEventListener(t, e => {
-  e.preventDefault();
-  if (t === 'drop') addFiles([...e.dataTransfer.files]);
-}));
+['dragover','drop'].forEach(t => $('drop').addEventListener(t, e => { e.preventDefault(); if (t === 'drop') addFiles([...e.dataTransfer.files]); }));
+$('go').onclick = () => stitch();
+$('auto').onclick = autoDetect;
+$('sort').onclick = () => { items.sort((a,b) => a.name.localeCompare(b.name, undefined, {numeric:true})); render(); schedule(); };
+$('clear').onclick = () => {
+  items.forEach(i => i.bmp.close && i.bmp.close()); items.length = 0; seams.clear();
+  $('out').style.display = 'none'; say(''); render();
+};
+function say(t){ $('msg').textContent = t || ''; }
+function schedule(){ clearTimeout(timer); if (items.length >= 2) timer = setTimeout(stitch, 350); }
 
+function thumb(b){ // 小缩略图，避免列表里解码大图占内存
+  const c = document.createElement('canvas'); c.width = 184; c.height = 320;
+  const h = Math.min(b.height, b.width * 320 / 184);
+  c.getContext('2d').drawImage(b, 0, 0, b.width, h, 0, 0, 184, h * 184 / b.width);
+  return c.toDataURL('image/jpeg', .7);
+}
 async function addFiles(files){
   files = files.filter(f => f.type.startsWith('image/'));
   for (const f of files){
     try{
       const bmp = await createImageBitmap(f, {imageOrientation:'from-image'});
-      items.push({bmp, url:URL.createObjectURL(f), name:f.name});
+      items.push({id:uid++, bmp, name:f.name, th:thumb(bmp)});
     }catch(err){ say('无法读取：' + f.name); }
   }
-  $('file').value = '';
-  render(); schedule();
+  $('file').value = ''; render(); schedule();
 }
-
 function render(){
   const list = $('list'); list.innerHTML = '';
   items.forEach((it, i) => {
     const d = document.createElement('div'); d.className = 'th';
-    d.innerHTML = `<img src="${it.url}" alt="第${i+1}张"><span class="n">${i+1}</span>
+    d.innerHTML = `<img src="${it.th}" alt="第${i+1}张"><span class="n">${i+1}</span>
       <div class="ops"><button aria-label="前移">‹</button><button aria-label="删除">✕</button><button aria-label="后移">›</button></div>`;
     const [l, x, r] = d.querySelectorAll('button');
     l.onclick = () => move(i, -1); r.onclick = () => move(i, 1);
-    x.onclick = () => { URL.revokeObjectURL(it.url); it.bmp.close && it.bmp.close(); items.splice(i,1); render(); schedule(); };
+    x.onclick = () => { it.bmp.close && it.bmp.close(); items.splice(i, 1); render(); schedule(); };
     list.appendChild(d);
   });
-  $('go').disabled = items.length < 2;
+  $('go').disabled = $('auto').disabled = items.length < 2;
+  $('sort').disabled = $('clear').disabled = !items.length;
 }
 function move(i, d){
   const j = i + d; if (j < 0 || j >= items.length) return;
   [items[i], items[j]] = [items[j], items[i]]; render(); schedule();
 }
-for (const id of ['top','bot']){
-  $(id).addEventListener('input', () => { $(id+'v').textContent = $(id).value; schedule(); });
-}
-$('go').onclick = () => stitch();
-function schedule(){ clearTimeout(timer); if (items.length >= 2) timer = setTimeout(stitch, 350); }
-function say(t){ $('msg').textContent = t || ''; }
 
-/* ---------- 匹配算法 ---------- */
-// 缩成灰度图（宽度 sw），尺寸以“输出宽度 W 的像素”为单位计算
-function gray(bmp, W, sw){
-  const f = sw / W, h = Math.max(1, Math.round(bmp.height * W / bmp.width * f));
+/* ---------- 灰度缓存 ---------- */
+function gray(it, W, sw){
+  const key = W + '_' + sw; it.gc = it.gc || {};
+  if (it.gc[key]) return it.gc[key];
+  const f = sw / W, h = Math.max(1, Math.round(it.bmp.height * W / it.bmp.width * f));
   const c = document.createElement('canvas'); c.width = sw; c.height = h;
   const x = c.getContext('2d', {willReadFrequently:true});
-  x.drawImage(bmp, 0, 0, sw, h);
+  x.drawImage(it.bmp, 0, 0, sw, h);
   const d = x.getImageData(0, 0, sw, h).data, g = new Uint8Array(sw * h);
   for (let i = 0, p = 0; i < g.length; i++, p += 4) g[i] = (d[p]*77 + d[p+1]*150 + d[p+2]*29) >> 8;
-  return {g, w:sw, h, f};
+  return (it.gc[key] = {g, w:sw, h, f});
 }
-// 在 A 的 [aTop,aBot) 中寻找 B 顶部（从 bTop 起 bh 行）的位置 y，返回 {y, score}
-function match(A, B, aTop, aBot, bTop, bh, y0, y1, cs, rs){
+function match(A, B, bTop, bh, y0, y1, cs, rs){
   let best = 1e9, by = -1;
   for (let y = y0; y <= y1; y++){
-    let s = 0, n = 0;
+    let s = 0, n = 0, dead = false;
     for (let r = 0; r < bh; r += rs){
       const ao = (y + r) * A.w, bo = (bTop + r) * B.w;
       for (let c = 0; c < A.w; c += cs){ s += Math.abs(A.g[ao + c] - B.g[bo + c]); n++; }
-      if (s / (n || 1) > best * 1.5 && r > bh / 4) { s = 1e12; break; } // 提前淘汰
+      if (r > bh / 4 && s / n > best * 1.5){ dead = true; break; } // 提前淘汰
     }
+    if (dead) continue;
     const m = s / (n || 1);
     if (m < best){ best = m; by = y; }
   }
   return {y:by, score:best};
 }
 
+/* ---------- 自动检测每张图顶部/底部重复的固定栏 ---------- */
+async function autoDetect(){
+  if (items.length < 2) return;
+  say('正在检测固定栏…'); await tick();
+  const W = items[0].bmp.width, sw = 160, hs = [], fs = [];
+  for (let i = 1; i < items.length; i++){
+    const A = gray(items[i-1], W, sw), B = gray(items[i], W, sw);
+    const rd = (a, b) => { let s = 0; for (let c = 0; c < sw; c++) s += Math.abs(A.g[a*sw+c] - B.g[b*sw+c]); return s / sw; };
+    const lim = Math.floor(Math.min(A.h, B.h) * .35);
+    let t = 0, b = 0;
+    while (t < lim && rd(t, t) < 3) t++;
+    while (b < lim && rd(A.h-1-b, B.h-1-b) < 3) b++;
+    hs.push(t / A.f); fs.push(b / A.f);
+  }
+  const med = a => a.sort((x, y) => x - y)[a.length >> 1];
+  const pad = v => v > 0 ? Math.min(600, Math.round(v) + 4) : 0;
+  S.top = pad(med(hs)); S.bot = pad(med(fs)); save(); syncUI();
+  clearTimeout(timer); await stitch();
+  say(`已自动设置：顶部 ${S.top}px，底部 ${S.bot}px。` + ($('msg').textContent ? '\n' + $('msg').textContent : ''));
+}
+
+/* ---------- 单个接缝（带缓存） ---------- */
+async function seam(i, W, H, n){
+  const {top, bot} = S, A = items[i-1], B = items[i];
+  const key = [A.id, B.id, W, top, bot, i > 1, i < n-1].join('_');
+  if (seams.has(key)) return seams.get(key);
+  const bTopOut = top, bBotOut = H[i] - (i < n-1 ? bot : 0);
+  const aTopOut = i > 1 ? top : 0, aBotOut = H[i-1] - bot;
+  let start = bTopOut, ok = false;
+  if (bBotOut - bTopOut > 60 && aBotOut - aTopOut > 60){
+    const sw1 = 160, A1 = gray(A, W, sw1), B1 = gray(B, W, sw1), f1 = A1.f;
+    const aT = Math.round(aTopOut*f1), aB = Math.min(A1.h, Math.round(aBotOut*f1));
+    const bT = Math.round(bTopOut*f1), bB = Math.min(B1.h, Math.round(bBotOut*f1));
+    const bh = Math.max(12, Math.min(bB - bT, Math.round((bB - bT) * .25)));
+    const c = match(A1, B1, bT, bh, aT, aB - bh, 1, 1);
+    if (c.y >= 0 && c.score < 14){
+      const sw2 = Math.min(W, 640), A2 = gray(A, W, sw2), B2 = gray(B, W, sw2), f2 = A2.f, r = f2 / f1;
+      const bT2 = Math.round(bTopOut*f2), aB2 = Math.min(A2.h, Math.round(aBotOut*f2)), bh2 = Math.round(bh * r);
+      const lo = Math.max(Math.round(aTopOut*f2), Math.round(c.y*r - r*2 - 2));
+      const hi = Math.min(aB2 - bh2, Math.round(c.y*r + r*2 + 2));
+      const fine = match(A2, B2, bT2, bh2, lo, hi, 2, 2);
+      if (fine.y >= 0){ start = Math.round(bTopOut + (aB2 - fine.y) / f2); ok = true; }
+    }
+  }
+  const res = {start:Math.min(Math.max(start, 0), bBotOut), ok, end:bBotOut};
+  if (seams.size > 300) seams.clear();
+  seams.set(key, res); return res;
+}
+
 async function stitch(){
   if (items.length < 2) return;
   if (running){ again = true; return; }
-  running = true; $('go').disabled = true; say('正在拼接…');
-  await new Promise(r => setTimeout(r, 30));
+  running = true; $('go').disabled = true;
   try{
-    const n = items.length, W = items[0].bmp.width;
-    const top = +$('top').value, bot = +$('bot').value;
+    const n = items.length, W = items[0].bmp.width, {bot} = S, warns = [];
     const H = items.map(it => Math.round(it.bmp.height * W / it.bmp.width));
-    const segStart = [0], segEnd = [], warns = [];
-    for (let i = 0; i < n; i++) segEnd[i] = H[i] - (i < n-1 ? bot : 0);
-
+    const segStart = [0], segEnd = H.map((h, i) => h - (i < n-1 ? bot : 0));
+    let okCount = 0;
     for (let i = 1; i < n; i++){
-      const bTopOut = top, bBotOut = H[i] - (i < n-1 ? bot : 0);
-      const aTopOut = i > 1 ? top : 0, aBotOut = segEnd[i-1];
-      let start = bTopOut, ok = false;
-      if (bBotOut - bTopOut > 60 && aBotOut - aTopOut > 60){
-        // 粗匹配
-        const sw1 = 160, A1 = gray(items[i-1].bmp, W, sw1), B1 = gray(items[i].bmp, W, sw1), f1 = A1.f;
-        const aT = Math.round(aTopOut*f1), aB = Math.min(A1.h, Math.round(aBotOut*f1));
-        const bT = Math.round(bTopOut*f1), bB = Math.min(B1.h, Math.round(bBotOut*f1));
-        const bh = Math.max(12, Math.min(bB - bT, Math.round((bB - bT) * 0.25)));
-        const c = match(A1, B1, aT, aB, bT, bh, aT, aB - bh, 1, 1);
-        if (c.y >= 0 && c.score < 14){
-          // 精匹配
-          const sw2 = Math.min(W, 640), A2 = gray(items[i-1].bmp, W, sw2), B2 = gray(items[i].bmp, W, sw2), f2 = A2.f;
-          const r = f2 / f1, bT2 = Math.round(bTopOut*f2), bB2 = Math.min(B2.h, Math.round(bBotOut*f2));
-          const aB2 = Math.min(A2.h, Math.round(aBotOut*f2)), bh2 = Math.round(bh * r);
-          const lo = Math.max(Math.round(aTopOut*f2), Math.round(c.y*r - r*2 - 2));
-          const hi = Math.min(aB2 - bh2, Math.round(c.y*r + r*2 + 2));
-          const fine = match(A2, B2, 0, aB2, bT2, bh2, lo, hi, 2, 2);
-          if (fine.y >= 0){
-            start = Math.round(bTopOut + (aB2 - fine.y) / f2);
-            ok = true;
-          }
-        }
-      }
-      if (!ok) warns.push(`第 ${i} 与第 ${i+1} 张没找到可靠的重叠，已直接首尾相接。`);
-      segStart[i] = Math.min(Math.max(start, 0), bBotOut);
-      if (ok && segStart[i] >= bBotOut) warns.push(`第 ${i+1} 张没有新增内容。`);
+      say(`正在匹配接缝 ${i}/${n-1}…`); await tick();
+      const s = await seam(i, W, H, n);
+      segStart[i] = s.start;
+      if (s.ok){ okCount++; if (s.start >= s.end) warns.push(`第 ${i+1} 张没有新增内容。`); }
+      else warns.push(`第 ${i} 与第 ${i+1} 张没找到可靠的重叠，已直接首尾相接。`);
     }
-
-    // 合成
+    say('正在合成…'); await tick();
     let total = 0;
     for (let i = 0; i < n; i++) total += Math.max(0, segEnd[i] - segStart[i]);
-    let k = 1;
-    if (W * total > MAX_PIXELS) k = Math.sqrt(MAX_PIXELS / (W * total));
-    const cv = $('out').querySelector('canvas') || document.createElement('canvas');
+    const k = W * total > MAX_PIXELS ? Math.sqrt(MAX_PIXELS / (W * total)) : 1;
     cv.width = Math.round(W * k); cv.height = Math.max(1, Math.round(total * k));
-    const ctx = cv.getContext('2d'); ctx.imageSmoothingQuality = 'high';
+    const ctx = cv.getContext('2d'), jpg = S.fmt === 'jpeg';
+    ctx.imageSmoothingQuality = 'high';
+    if (jpg){ ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height); }
     let cur = 0;
     for (let i = 0; i < n; i++){
       const len = segEnd[i] - segStart[i]; if (len <= 0) continue;
@@ -201,13 +249,16 @@ async function stitch(){
       ctx.drawImage(items[i].bmp, 0, segStart[i] * sc, items[i].bmp.width, len * sc, 0, dy, cv.width, Math.max(1, dy2 - dy));
       cur += len;
     }
-    const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
-    if (!blob) throw new Error('导出失败，图片可能太大');
+    const w = cv.width, h = cv.height;
+    const blob = await new Promise(r => cv.toBlob(r, jpg ? 'image/jpeg' : 'image/png', S.q / 100));
+    cv.width = cv.height = 0; // 立即释放画布内存（iOS 很重要）
+    if (!blob) throw new Error('导出失败，图片可能太大，可改用 JPEG 或分段拼接');
     if (lastUrl) URL.revokeObjectURL(lastUrl);
     lastBlob = blob; lastUrl = URL.createObjectURL(blob);
-    $('res').src = lastUrl; $('dl').href = lastUrl; $('out').style.display = 'block';
-    $('info').textContent = `${cv.width} × ${cv.height} px，${(blob.size/1048576).toFixed(1)} MB` +
-      (k < 1 ? '（超出 iOS 画布上限，已等比缩小）' : '') + '。也可长按下方图片选择“添加到照片”。';
+    $('res').src = lastUrl; $('dl').href = lastUrl; $('dl').download = 'stitched.' + (jpg ? 'jpg' : 'png');
+    $('out').style.display = 'block';
+    $('info').textContent = `${w} × ${h} px，${(blob.size/1048576).toFixed(1)} MB，${n} 张，接缝成功 ${okCount}/${n-1}` +
+      (k < 1 ? '（超出 iOS 画布上限，已等比缩小）' : '') + '。也可长按结果图选“添加到照片”。';
     say(warns.join('\n'));
   }catch(err){
     say('拼接失败：' + err.message);
@@ -219,12 +270,13 @@ async function stitch(){
 
 $('share').onclick = async () => {
   if (!lastBlob) return;
-  const file = new File([lastBlob], 'stitched.png', {type:'image/png'});
+  const file = new File([lastBlob], 'stitched.' + (S.fmt === 'jpeg' ? 'jpg' : 'png'), {type:lastBlob.type});
   try{
     if (navigator.canShare && navigator.canShare({files:[file]})) await navigator.share({files:[file]});
     else $('dl').click();
   }catch(e){ /* 用户取消 */ }
 };
+render();
 </script>
 </body>
 </html>
